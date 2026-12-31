@@ -1,6 +1,6 @@
 /* LAST SIGNAL - shared runtime configuration */
 window.LSConfig = Object.freeze({
-  version: '2.7.5',
+  version: '2.7.6',
   sharedLearningUrl: 'https://last-signal-qr5u.onrender.com/learning',
   worldSize: 1000,
   normalDrawDistance: 95,

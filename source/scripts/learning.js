@@ -349,6 +349,40 @@ function importData(input){
  const upgraded={...raw,brains:Array.from({length:BRAIN_COUNT},(_,i)=>normalizeBrain(raw.brains[i],i))};
  memory=upgraded;save();refreshDebug([]);return{imported:raw.brains.length,total:BRAIN_COUNT,matches:memory.matches};
 }
+// Adds what changed between base and local onto remote, so that no device ever replaces
+// the shared memory. Limits match the ones the individual learning rules use.
+// 'counts' shares its key names with the action values but is an unlimited counter.
+const MERGE_LIMITS={idle:2,relations:2.5,weapons:1.5,counts:Infinity};
+const MERGE_SIGNED=new Set([...ACTIONS,...IDLE_ACTIONS,...EXPLORE_ACTIONS,'w1','b1','w2','b2','estimate','value','trust','hostility','cooperation','threat','playerThreat']);
+const MERGE_LOGS=new Set(['history','revisions']);
+function mergeValue(remote,base,local,key,limit){
+ if(typeof local==='number'||typeof remote==='number'){
+  const r=Number.isFinite(remote)?remote:0,b=Number.isFinite(base)?base:0,l=Number.isFinite(local)?local:b,sum=r+l-b;
+  return MERGE_SIGNED.has(key)?clamp(sum,-limit,limit):Math.max(0,sum);
+ }
+ if(MERGE_LOGS.has(key)){
+  const known=new Set((base||[]).map(x=>JSON.stringify(x)));
+  return [...(remote||[]),...(local||[]).filter(x=>!known.has(JSON.stringify(x)))].slice(key==='history'?-12:-BELIEF_LOG_LIMIT);
+ }
+ // Array items keep the name of their list; it decides which limit applies.
+ if(Array.isArray(remote))return remote.map((x,i)=>mergeValue(x,base?.[i],local?.[i],key,limit));
+ if(remote&&typeof remote==='object'||local&&typeof local==='object'){
+  const out={};
+  for(const k of new Set([...Object.keys(remote||{}),...Object.keys(local||{})]))
+   out[k]=mergeValue(remote?.[k],base?.[k],local?.[k],k,k==='playerRelation'?MERGE_LIMITS.relations:MERGE_LIMITS[k]??limit);
+  return out;
+ }
+ return remote??local;
+}
+function mergeSnapshots(remote,base,local){
+ // A reset or an imported backup is not a continuation of base: there is no
+ // meaningful difference to add, and it must not erase everyone's memory.
+ if(!base||base.createdAt!==local.createdAt||local.matches<base.matches)return remote;
+ const norm=x=>Array.from({length:BRAIN_COUNT},(_,i)=>normalizeBrain(JSON.parse(JSON.stringify(x.brains?.[i]??null)),i));
+ const r=norm(remote),b=norm(base),l=norm(local);
+ return{...remote,matches:remote.matches+local.matches-base.matches,
+  brains:r.map((brain,i)=>({...mergeValue(brain,b[i],l[i],'',3),id:i}))};
+}
 function exportData(){return JSON.stringify(memory,null,2)}
 function downloadMemoryJSON(filename){
  // Build and validate the complete backup before allowing an irreversible reset.
@@ -430,5 +464,5 @@ function refreshDebug(currentEnemies=[]){
  const mv=window.LSMovementAudit?.html();if(mv)debugRoot.querySelector('[data-view]').insertAdjacentHTML('afterbegin',mv);
 }
 if(typeof document!=='undefined'){if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',initDebug);else initDebug()}
-window.LSLearning={beginCoverTrial,coverTrialFired,chooseCoverFollowup,settleCoverTrial,beginMatch,setMatchElapsed,brainOf,sessionOf,chooseCombat,pickTarget,pickPartner,chooseIdle,chooseExplore,rememberDecision,weaponPreference,evidenceInterest,investigationBias,onPickup,onDamage,onKill,socialPulse,finishMatch,snapshot,reset,exportData,importData,refreshDebug,targetKey,_memory:()=>memory};
+window.LSLearning={beginCoverTrial,coverTrialFired,chooseCoverFollowup,settleCoverTrial,beginMatch,setMatchElapsed,brainOf,sessionOf,chooseCombat,pickTarget,pickPartner,chooseIdle,chooseExplore,rememberDecision,weaponPreference,evidenceInterest,investigationBias,onPickup,onDamage,onKill,socialPulse,finishMatch,snapshot,reset,mergeSnapshots,exportData,importData,refreshDebug,targetKey,_memory:()=>memory};
 })();

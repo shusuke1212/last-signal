@@ -36,6 +36,7 @@ function validate(snapshot) {
   const context = {window:{}};
   runInNewContext(learningSource, context);
   context.window.LSLearning.importData(raw);
+  return raw;
 }
 
 async function readGitHub() {
@@ -46,10 +47,15 @@ async function readGitHub() {
   return response.json();
 }
 
-async function saveGitHub(snapshot) {
+class StaleSnapshot extends Error {}
+
+async function saveGitHub(snapshot, mergedFrom) {
   const content = Buffer.from(snapshot).toString('base64');
   for (let attempt = 0; attempt < 3; attempt++) {
-    const {sha} = await readGitHub();
+    const {sha, content: saved} = await readGitHub();
+    // Accept only data built on the current version, never a blind replacement.
+    const current = JSON.parse(Buffer.from(saved, 'base64').toString('utf8'));
+    if (current.updatedAt !== mergedFrom) throw new StaleSnapshot('Snapshot is based on an older version.');
     const response = await fetch(endpoint, {
       method:'PUT', headers:githubHeaders, signal:AbortSignal.timeout(8000),
       body:JSON.stringify({message:'Update LAST SIGNAL shared learning', content, sha, branch:GITHUB_BRANCH})
@@ -94,12 +100,14 @@ createServer(async (request, response) => {
     if (request.headers['content-type']?.split(';')[0] !== 'application/json') return send(415);
     const snapshot = await readBody(request);
     if (snapshot === null) return send(413);
-    try { validate(snapshot); } catch { return send(400, '{"error":"Invalid learning data"}'); }
-    const job = writes.then(() => saveGitHub(snapshot));
+    let raw;
+    try { raw = validate(snapshot); } catch { return send(400, '{"error":"Invalid learning data"}'); }
+    const job = writes.then(() => saveGitHub(snapshot, raw.mergedFrom));
     writes = job.catch(() => {});
     await job;
     return send(204);
   } catch (error) {
+    if (error instanceof StaleSnapshot) return send(409, '{"error":"Merge with the latest data first"}');
     console.error(error.message);
     return send(502, '{"error":"Shared save unavailable"}');
   }
