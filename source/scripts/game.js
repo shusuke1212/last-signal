@@ -93,8 +93,12 @@
     fastSimToken = 0;
   let batchRun = null;
   let touchCrouch = false;
+  // Real time spent in pause / arsenal screens, excluded from the match clock.
+  let pausedSeconds = 0;
   function gameNow() {
-    return fastSimClock === null ? performance.now() / 1000 : fastSimClock;
+    return fastSimClock === null
+      ? performance.now() / 1000 - pausedSeconds
+      : fastSimClock;
   }
   let lastInputType = 'unknown',
     pauseOpenedAt = 0,
@@ -2394,6 +2398,12 @@
       if (edge < 3) {
         player.hp -= dt * 18;
         flashDamage();
+        // Route the last point of damage through hurt() so the match actually ends.
+        if (player.hp <= 0) {
+          player.hp = 0;
+          hurt(player, 0, { name: 'BORDER' }, 'border');
+          return;
+        }
       }
     } else $('#borderWarning').classList.add('hidden');
     if (mouseDown && current().auto) tryFire();
@@ -2436,7 +2446,7 @@
       updateProjectiles(dt);
       updateTraps(dt, now);
       let alive = enemies.filter((e) => e.alive).length;
-      if (alive === 0) {
+      if (alive === 0 && player.alive) {
         endGame('LAST SURVIVOR');
         return;
       }
@@ -2470,7 +2480,12 @@
     soundEvents.forEach((s) => (s.life -= dt));
     soundEvents = soundEvents.filter((s) => s.life > 0);
     feed.forEach((f) => (f.life -= dt));
-    feed = feed.filter((f) => f.life > 0);
+    if (feed.some((f) => f.life <= 0)) {
+      feed = feed.filter((f) => f.life > 0);
+      // Oldest entries are last; removing them avoids replaying the others' animation.
+      const list = $('#feed');
+      while (list.children.length > feed.length) list.lastElementChild.remove();
+    }
     if (hitTimer > 0) {
       hitTimer -= dt;
       if (hitTimer <= 0) $('#crosshair').classList.remove('hit');
@@ -2914,7 +2929,7 @@
             : e.tactic === 'retreat'
               ? Math.min(48, baseDesired * 1.5)
               : baseDesired,
-      side = Math.sin(performance.now() / 700 + e.id),
+      side = Math.sin(gameNow() / 0.7 + e.id),
       fx = Math.sin(e.yaw),
       fz = -Math.cos(e.yaw),
       rx = Math.cos(e.yaw),
@@ -3284,14 +3299,14 @@
         t.owner === 'player' ? enemies.filter((e) => e.alive) : [player];
       for (const v of victims)
         if (dist(t, v) < 6 && Math.abs((v.y || 0) - t.y) < 4)
-          hurt(v, data.damage * (1 - dist(t, v) / 9), attacker);
+          hurt(v, data.damage * (1 - dist(t, v) / 9), attacker, t.type);
       msg(target === player ? '地雷を踏んだ' : '地雷が作動');
     } else if (t.type === 'bear') {
-      hurt(target, data.damage, attacker);
+      hurt(target, data.damage, attacker, t.type);
       target.immobile = Math.max(target.immobile || 0, 3);
       msg(target === player ? '虎バサミ：3秒間移動不能' : '虎バサミが作動');
     } else {
-      hurt(target, data.damage, attacker);
+      hurt(target, data.damage, attacker, t.type);
       target.immobile = Math.max(target.immobile || 0, 0.7);
       target.revealedUntil = now + 8;
       for (const e of enemies)
@@ -3501,7 +3516,9 @@
       }
       return;
     }
-    let wid = attacker === player ? current().id : attacker?.wid;
+    // The weapon that fired the round, not whatever the attacker holds on impact.
+    let wid =
+      sourceWeapon ?? (attacker === player ? current().id : attacker?.wid);
     if (
       t !== player &&
       Number.isFinite(attacker?.x) &&
@@ -3624,8 +3641,11 @@
     if (player.lead <= 0 && g.lead > 0) {
       player.lead = g.lead;
       player.cool = g.lead;
+      const token = burstToken;
       setTimeout(() => {
-        if (state === 'play' && current().id === g.id) fireNow(g);
+        // Reload, swap, pickup, pause and knife stun all cancel a queued shot.
+        if (token === burstToken && state === 'play' && current().id === g.id)
+          fireNow(g);
       }, g.lead * 1000);
       return;
     }
@@ -3831,11 +3851,11 @@
       (w.kind !== 'melee' && firearmStunned(player))
     )
       return;
+    let a = ammo[w.id];
+    if (w.mag !== Infinity && a.mag <= 0) return;
     lastViewShotAt = gameNow();
     lastViewKick = w.kick || 1;
     window.LSAudio?.shot(w);
-    let a = ammo[w.id];
-    if (w.mag !== Infinity && a.mag <= 0) return;
     recordTactics(player, w.kind === 'melee' ? 'melee' : 'fire');
     if (w.mag !== Infinity) a.mag--;
     if (!fromBurst) player.cool = 1 / w.rof;
@@ -3849,9 +3869,13 @@
         bd = w.range;
       for (const e of enemies) {
         if (!e.alive) continue;
-        let d = dist(e, player);
+        let d = dist(e, player),
+          facing = Math.abs(
+            angleDiff(Math.atan2(e.x - player.x, -(e.z - player.z)), player.yaw)
+          );
         if (
           d < bd &&
+          (d < 0.6 || facing < 1.05) &&
           clearShot3D(player.x, camY, player.z, e.x, (e.y || 0) + 1.1, e.z)
         ) {
           best = e;
@@ -3895,8 +3919,6 @@
   function reload() {
     let w = current();
     if (w.kind === 'utility' || firearmStunned(player)) return;
-    burstToken++;
-    player.bursting = false;
     let a = ammo[w.id];
     if (
       w.mag === Infinity ||
@@ -3905,6 +3927,8 @@
       a.reserve <= 0
     )
       return;
+    burstToken++;
+    player.bursting = false;
     clearAim(false);
     player.reloading = w.reload;
     player.reloadTotal = w.reload;
@@ -3955,22 +3979,24 @@
       slot = g.kind === 'sidearm' || g.kind === 'utility' ? 2 : 1,
       old = player.slots[slot],
       newAmmo = g.kind === 'utility' ? null : copyAmmo(groundWeaponAmmo(p)),
-      oldAmmo = old && W[old] ? copyAmmo(ammo[old]) : null;
+      oldAmmo = old && W[old] ? copyAmmo(ammo[old]) : null,
+      oldTrap = G[old]?.utility,
+      oldCharges = player.trapCounts[oldTrap],
+      newCharges = p.charges ?? g.charges;
+    // Trap kits keep their remaining count on the ground, just like ammunition.
+    if (oldCharges !== undefined) player.trapCounts[oldTrap] = 0;
     player.slots[slot] = g.id;
     if (old) {
       p.wid = old;
       p.ammoState = oldAmmo;
+      p.charges = oldCharges;
     } else {
       p.taken = true;
       p.ammoState = null;
       reportPickupDisappearance(p, player);
     }
-    if (
-      g.kind === 'utility' &&
-      g.utility !== 'rope' &&
-      player.trapCounts[g.utility] === 0
-    )
-      player.trapCounts[g.utility] = g.charges;
+    if (g.kind === 'utility' && g.utility !== 'rope')
+      player.trapCounts[g.utility] = newCharges;
     if (g.kind !== 'utility') ammo[g.id] = newAmmo;
     player.slot = slot;
     player.reloading = 0;
@@ -4219,7 +4245,7 @@
       center,
       y + 29
     );
-    let fov = scopeVisualActive(current(), aimFactor()) ? 0.23 : 1.05,
+    let fov = viewFov(),
       ladderX = center - 48,
       pitchDeg = (player.pitch * 180) / Math.PI;
     oriCtx.font = '700 10px monospace';
@@ -4227,7 +4253,7 @@
       let rad = (a * Math.PI) / 180,
         diff = rad - player.pitch;
       if (Math.abs(diff) > fov * 0.48) continue;
-      let sy = h / 2 - (diff / (fov / 2)) * (h / 2),
+      let sy = h / 2 - (Math.tan(diff) / Math.tan(fov / 2)) * (h / 2),
         major = a % 10 === 0,
         len = major ? 22 : 12;
       oriCtx.strokeStyle =
@@ -4911,10 +4937,9 @@
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     let g = current(),
       aim = aimFactor(),
-      ease = aim * aim * (3 - 2 * aim),
       scopeZoom = g.id === 'longshot' && player.aiming && aim > 0.05,
       drawFar = gameMode === 'training' ? 125 : scopeZoom ? SCOPE_FAR : FAR,
-      fov = 1.05 + ((g.adsFov ?? 1.05) - 1.05) * ease;
+      fov = viewFov();
     gl.uniform1f(fogFarLoc, drawFar);
     let pr = M.persp(fov, canvas.width / canvas.height, 0.08, drawFar),
       vi = M.view(
@@ -4969,10 +4994,17 @@
     }
     drawViewWeapon(time);
   }
+  function viewFov() {
+    let aim = aimFactor(),
+      ease = aim * aim * (3 - 2 * aim);
+    return 1.05 + ((current().adsFov ?? 1.05) - 1.05) * ease;
+  }
   function loop(t) {
     let dt = Math.min(0.05, (t - last) / 1000 || 0);
+    if (state === 'paused' || state === 'arsenal')
+      pausedSeconds += Math.max(0, t - last) / 1000;
     last = t;
-    update(dt, t / 1000);
+    update(dt, t / 1000 - pausedSeconds);
     if (state !== 'resolving') {
       render();
       drawOrientationHUD();
@@ -4997,7 +5029,8 @@
       : back;
   }
   function openPause() {
-    if (state !== 'play') return;
+    // A dead player is already on the way to the result; pausing would strand it.
+    if (state !== 'play' || !player?.alive) return;
     burstToken++;
     if (player) player.bursting = false;
     state = 'paused';
@@ -5042,7 +5075,7 @@
     if (fastSimActive) return;
     fastSimActive = true;
     state = 'resolving';
-    fastSimClock = performance.now() / 1000;
+    fastSimClock = gameNow();
     const token = ++fastSimToken,
       startRemaining = Math.max(0, remaining),
       progress = document.querySelector('#resolutionProgress'),
@@ -5095,6 +5128,13 @@
             lastNpcLiveSignalAt = fastSimClock;
             broadcastSignalEvidence(fastSimClock, true);
           }
+        } else if (totalTime < 600 && remaining <= totalTime / 2) {
+          const interval = Math.max(15, totalTime / 6);
+          const pulse = Math.floor((totalTime - remaining) / interval);
+          if (pulse !== lastPulse) {
+            lastPulse = pulse;
+            broadcastSignalEvidence(fastSimClock, false);
+          }
         }
         count++;
       }
@@ -5143,16 +5183,21 @@
     $('#result').classList.remove('hidden');
     rank = rank || 1 + enemies.filter((e) => e.alive).length;
     let won = reason === 'LAST SURVIVOR',
-      retired = reason === 'RETIRED';
+      retired = reason === 'RETIRED',
+      timeUp = reason === 'TIME SURVIVED';
     $('#resultEyebrow').textContent = won
       ? 'MISSION COMPLETE'
       : retired
         ? 'MISSION ABORTED'
+        : timeUp
+          ? 'TIME LIMIT · 生存'
         : 'SIGNAL LOST';
     $('#resultTitle').innerHTML = won
       ? 'LAST <span>SIGNAL</span>'
       : retired
         ? 'RE<span>TIRED</span>'
+        : timeUp
+          ? 'TIME <span>UP</span>'
         : 'GAME <span>OVER</span>';
     $('#resultRank').textContent = `#${rank}`;
     $('#resultSub').textContent =
@@ -5274,11 +5319,44 @@
   };
 
   // キーボード・マウス・タッチ入力
+  const GAME_KEYS = new Set([
+    'KeyW',
+    'KeyA',
+    'KeyS',
+    'KeyD',
+    'KeyE',
+    'KeyR',
+    'KeyF',
+    'KeyQ',
+    'KeyT',
+    'Digit1',
+    'Digit2',
+    'Digit3',
+    'BracketLeft',
+    'BracketRight'
+  ]);
+  // Ctrl+W cannot be prevented by a page. Fullscreen can capture it where the
+  // Keyboard Lock API exists; otherwise ask before the tab closes mid-match.
+  document.addEventListener('fullscreenchange', () => {
+    if (document.fullscreenElement)
+      navigator.keyboard?.lock?.([...GAME_KEYS]).catch(() => {});
+    else navigator.keyboard?.unlock?.();
+  });
+  addEventListener('beforeunload', (e) => {
+    if (gameMode !== 'survival' || !['play', 'paused', 'arsenal'].includes(state))
+      return;
+    e.preventDefault();
+    e.returnValue = '';
+  });
   addEventListener('keydown', (e) => {
     if (state === 'play') lockTouchAimAssistForMatch();
     if (['Space', 'Tab'].includes(e.code)) e.preventDefault();
+    // Ctrl is sprint: keep Ctrl+S / D / R / E / F from triggering the browser.
+    if (state === 'play' && e.ctrlKey && GAME_KEYS.has(e.code))
+      e.preventDefault();
     keys[e.code] = true;
     if (state === 'play') {
+      if (!player.alive) return;
       if (gameMode === 'training') {
         if (e.code === 'BracketLeft' && !e.repeat) {
           cycleTrainingWeapon(-1);
@@ -5299,14 +5377,14 @@
       }
       if (e.code === 'Space' && !e.repeat) jump();
       if (e.code === 'KeyR') reload();
-      if (e.code === 'KeyE') {
+      if (e.code === 'KeyE' && !e.repeat) {
         if (actionType === 'rope') useRope();
         else pickup();
       }
       if (e.code === 'Digit1') swap(0);
       if (e.code === 'Digit2') swap(1);
       if (e.code === 'Digit3') swap(2);
-      if (e.code === 'KeyF' || e.code === 'KeyQ')
+      if ((e.code === 'KeyF' || e.code === 'KeyQ') && !e.repeat)
         swap(player.slot === 1 ? 2 : 1);
       if (e.code === 'Tab') {
         burstToken++;
@@ -5320,8 +5398,10 @@
       state === 'paused' &&
       e.code === 'Escape' &&
       performance.now() - pauseOpenedAt > 180
-    )
-      resumeGame();
+    ) {
+      if ($('#settings').classList.contains('hidden')) resumeGame();
+      else closeSettings();
+    }
     else if (state === 'arsenal' && (e.code === 'Tab' || e.code === 'Escape'))
       closeArsenal();
   });
@@ -5397,6 +5477,7 @@
   }
   canvas.addEventListener('mousedown', (e) => {
     if (state !== 'play') return;
+    document.activeElement?.blur?.();
     let mode = resolvedLookMode();
     lastInputType = 'mouse';
     updateInputTest('mouse', 'mousedown', 0, 0);
@@ -5597,8 +5678,11 @@
     if (!gl && !initGL()) return;
     startTraining();
   };
-  $('#trainingWeaponSelect').onchange = (e) =>
+  $('#trainingWeaponSelect').onchange = (e) => {
     setTrainingWeapon(e.target.value);
+    // A focused select would treat WASD as type-ahead and change the weapon.
+    e.target.blur();
+  };
   $('#trainingPrev').onclick = () => cycleTrainingWeapon(-1);
   $('#trainingNext').onclick = () => cycleTrainingWeapon(1);
   $('#trainingReset').onclick = () => resetTrainingTargets(true);
@@ -5715,10 +5799,14 @@
   });
   canvas.addEventListener('pointermove', (e) => {
     if (e.pointerId === lookId && state === 'play') {
-      let sense = aimLookFactor();
-      player.yaw += (e.clientX - lastTouchX) * 0.005 * sense;
+      let sense = aimLookFactor(),
+        sx = (inputSettings.sensX || 100) / 100,
+        sy =
+          ((inputSettings.sensY || 100) / 100) *
+          (inputSettings.invertY ? -1 : 1);
+      player.yaw += (e.clientX - lastTouchX) * 0.005 * sense * sx;
       player.pitch = clamp(
-        player.pitch - (e.clientY - lastTouchY) * 0.004 * sense,
+        player.pitch - (e.clientY - lastTouchY) * 0.004 * sense * sy,
         -1.15,
         1.15
       );
@@ -5800,7 +5888,10 @@
   document.addEventListener('fullscreenchange', () => {
     if (state === 'paused') updateResumeButton();
   });
-  addEventListener('blur', resetTouchControls);
+  addEventListener('blur', () => {
+    keys = {};
+    resetTouchControls();
+  });
   requestAnimationFrame(loop);
   const modelContext = document.modelContext;
   if (modelContext?.registerTool) {
